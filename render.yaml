@@ -9,3 +9,7 @@ services:
     envVars:
       - key: BOT_TOKEN
         sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: SITES_CONFIG
+        sync: false

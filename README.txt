@@ -24,3 +24,8 @@ GIFs it already found (same topic), 6 GIF pages at a time.
 - Inline: 30 GIFs per batch; Telegram asks for the next batch when you scroll to the bottom.
 - /search: 10 per page; "Next" loads more until the related chain runs out.
 /debug <words> shows each page opened, how many GIF links it had, and why any were dropped.
+
+MULTIPLE SITES / DNS (owner only; set OWNER_ID, get it with /myid)
+- /addsite name https://example.com/search?q={q}&page={page}
+- /sites to tick sources, /delsite name, /dns cloudflare|google|adguard|system
+- /export, then paste the output into the SITES_CONFIG env var so it survives redeploys.

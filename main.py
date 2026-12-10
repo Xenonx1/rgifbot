@@ -1,11 +1,13 @@
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
 import signal
 import time
 from collections import Counter, deque
+from itertools import zip_longest
 from urllib.parse import quote
 
 import aiohttp
@@ -26,7 +28,9 @@ from telegram.ext import (
     InlineQueryHandler,
 )
 
+import sources
 from gifreels import SITE, media_url, parse_listing, slugify
+from sources import BUILTIN, CONFIG, DNS_PRESETS
 
 # --------------------------------------------------------------------------- #
 # Config
@@ -34,6 +38,7 @@ from gifreels import SITE, media_url, parse_listing, slugify
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 PORT = int(os.getenv("PORT", "10000"))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+OWNER_ID = int(os.getenv("OWNER_ID") or 0)   # only this user can change sites / DNS
 
 # Where to look for results. {slug} = "big-tits", {q} = url-encoded query.
 # If you find the site's real search URL (browser dev tools > Network), set it
@@ -208,42 +213,78 @@ class Feed:
 
     def __init__(self) -> None:
         self.items: list[dict] = []     # verified GIFs in display order
-        self.seen: set[str] = set()     # every GIF id discovered
-        self.queue: deque[str] = deque()  # GIF pages we can still open for 'Related'
-        self.started = False
+        self.seen: set[str] = set()     # every media URL discovered
+        self.queue: deque[str] = deque()  # gifreels pages we can still open for 'Related'
+        self.sites = sources.enabled_sites()
+        self.pages = {name: 0 for name in self.sites}
+        self.done: set[str] = set()
         self.exhausted = False
         self.lock = asyncio.Lock()
         self.created = time.monotonic()
 
 
-async def grow(session, query: str, feed: Feed, deadline: float, fails: Counter, stats) -> None:
-    """One growth step: first the site listing, afterwards 'Related' lists of known GIFs."""
-    found: list[dict] = []
-
-    if not feed.started:
-        feed.started = True
-        for item in await first_page(session, query, fails, stats):
-            if item["id"] not in feed.seen:
-                feed.seen.add(item["id"])
-                found.append(item)
+async def gifreels_step(session, query: str, feed: Feed, fails: Counter, stats) -> list[dict]:
+    """First the site listing, afterwards 'Related' lists of known GIFs."""
+    if not feed.pages[BUILTIN]:
+        found = await first_page(session, query, fails, stats)
     else:
         batch = [feed.queue.popleft() for _ in range(min(EXPAND_BATCH, len(feed.queue)))]
-        for related in await asyncio.gather(*(related_of(session, g, fails, stats) for g in batch)):
-            for item in related:
-                if item["id"] not in feed.seen:
-                    feed.seen.add(item["id"])
-                    found.append(item)
+        lists = await asyncio.gather(*(related_of(session, g, fails, stats) for g in batch))
+        found = [item for related in lists for item in related]
+    feed.pages[BUILTIN] += 1
+
+    out = []
+    for item in found:
+        url = media_url(item["id"])
+        if url not in feed.seen:
+            feed.seen.add(url)
+            feed.queue.append(item["id"])
+            out.append({"title": item["title"], "media_url": url})
+    if not feed.queue:
+        feed.done.add(BUILTIN)
+    return out
+
+
+async def custom_step(session, name: str, query: str, feed: Feed, fails: Counter, stats) -> list[dict]:
+    """One results page of a user-added site."""
+    template = CONFIG["sites"].get(name, "")
+    feed.pages[name] += 1
+    url = (template.replace("{slug}", slugify(query)).replace("{q}", quote(query))
+           .replace("{page}", str(feed.pages[name])))
+    html, status = await fetch_listing(session, url, fails)
+    urls = sources.find_mp4s(html, url) if html else []
+    if html and not urls:
+        links = sources.find_detail_links(html, url)
+        pages = await asyncio.gather(*(fetch_listing(session, u, fails) for u in links))
+        for link, (page, _) in zip(links, pages):
+            urls += sources.find_mp4s(page, link)[:1] if page else []
+    new = [u for u in dict.fromkeys(urls) if u not in feed.seen]
+    feed.seen.update(new)
+    if stats is not None:
+        stats.append({"url": url, "status": status, "ids": len(new)})
+    if not new or "{page}" not in template:
+        feed.done.add(name)
+    return [{"title": f"{name}: {query}", "media_url": u} for u in new]
+
+
+async def grow(session, query: str, feed: Feed, deadline: float, fails: Counter, stats) -> None:
+    """One growth step across all selected sites, mixing their results."""
+    steps = [
+        gifreels_step(session, query, feed, fails, stats) if name == BUILTIN
+        else custom_step(session, name, query, feed, fails, stats)
+        for name in feed.sites if name not in feed.done
+    ]
+    lists = await asyncio.gather(*steps)
+    found = [item for row in zip_longest(*lists) for item in row if item]
 
     cands = [
-        {"id": i["id"], "title": i["title"], "media_url": media_url(i["id"]), "order": n}
-        for n, i in enumerate(found)
+        {**item, "id": hashlib.md5(item["media_url"].encode()).hexdigest(), "order": n}
+        for n, item in enumerate(found)
     ]
     verified = await verify_many(session, cands, deadline, len(cands), fails)
     verified.sort(key=lambda v: (v["rank"], v["order"]))
     feed.items.extend(verified)
-    feed.queue.extend(c["id"] for c in cands)
-    if not feed.queue:
-        feed.exhausted = True
+    feed.exhausted = len(feed.done) == len(feed.sites)
 
 
 def get_feed(query: str) -> Feed:
@@ -281,13 +322,101 @@ async def get_range(session, query: str, start: int, count: int, budget: float, 
 # --------------------------------------------------------------------------- #
 # Telegram handlers
 # --------------------------------------------------------------------------- #
+def is_owner(update: Update) -> bool:
+    return bool(OWNER_ID) and update.effective_user.id == OWNER_ID
+
+
+def apply_changes() -> None:
+    sources.save_config()
+    FEEDS.clear()  # old results came from the old selection / DNS
+
+
+def sites_keyboard() -> InlineKeyboardMarkup:
+    on = sources.enabled_sites()
+    rows = [
+        [InlineKeyboardButton(f"{'✅' if name in on else '⬜'} {name}", callback_data=f"site:{name}")]
+        for name in sources.all_sites()
+    ]
+    rows.append([InlineKeyboardButton("Select all", callback_data="site:*")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/myid /sites /addsite /delsite /dns /export"""
+    reply = update.effective_message.reply_text
+    cmd = update.effective_message.text.split()[0][1:].split("@")[0].lower()
+    args = context.args
+
+    if cmd == "myid":
+        await reply(f"Your ID: {update.effective_user.id}")
+    elif not is_owner(update):
+        await reply("Owner only. Set OWNER_ID in Render (get yours with /myid).")
+    elif cmd == "sites":
+        await reply("Tap to turn sources on or off:", reply_markup=sites_keyboard())
+    elif cmd == "addsite":
+        name = args[0].lower() if args else ""
+        if len(args) != 2 or not re.fullmatch(r"[a-z0-9_-]{1,20}", name) or name == BUILTIN \
+                or not sources.valid_template(args[1]):
+            await reply("Usage: /addsite name https://example.com/search?q={q}&page={page}\n"
+                        "Use {q} or {slug} for the search word; {page} is optional.")
+            return
+        CONFIG["sites"][name] = args[1]
+        if name not in CONFIG["enabled"]:
+            CONFIG["enabled"].append(name)
+        apply_changes()
+        await reply(f"Added and enabled {name}.")
+    elif cmd == "delsite":
+        if not args or CONFIG["sites"].pop(args[0].lower(), None) is None:
+            await reply("Usage: /delsite name (see /sites)")
+            return
+        CONFIG["enabled"] = [s for s in CONFIG["enabled"] if s != args[0].lower()]
+        apply_changes()
+        await reply("Removed.")
+    elif cmd == "dns":
+        choice = args[0] if args else ""
+        if choice not in DNS_PRESETS and not choice.startswith("https://"):
+            await reply(f"Current: {CONFIG['dns']}\nUsage: /dns {' | '.join(DNS_PRESETS)} | https://<DoH JSON URL>")
+            return
+        CONFIG["dns"] = choice
+        apply_changes()
+        await reply(f"DNS set to {choice}.")
+    elif cmd == "export":
+        await reply("Save this as SITES_CONFIG in Render:")
+        await reply(json.dumps(CONFIG, separators=(",", ":")), disable_web_page_preview=True)
+
+
+async def site_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    callback = update.callback_query
+    if not is_owner(update):
+        await callback.answer("Owner only.", show_alert=True)
+        return
+    name = callback.data.partition(":")[2]
+    on = sources.enabled_sites()
+    if name == "*":
+        on = sources.all_sites()
+    elif name in on:
+        on.remove(name)
+    elif name in sources.all_sites():
+        on.append(name)
+    if not on:
+        await callback.answer("Keep at least one site on.", show_alert=True)
+        return
+    CONFIG["enabled"] = on
+    apply_changes()
+    await callback.answer("Saved")
+    try:
+        await callback.message.edit_reply_markup(sites_keyboard())
+    except TelegramError:
+        pass
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         "GifReels Search Bot (18+ adult content)\n\n"
         "Private search: /search big tits\n"
         "Inline search: type @YourBotUsername latina in any chat, "
         "pick a result and it is sent to that chat.\n\n"
-        "Results come from gifreels.com."
+        "Owner: /sites /addsite /delsite /dns /export"
     )
 
 
@@ -297,7 +426,7 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.effective_message.reply_text("Usage: /search latina")
         return
 
-    status = await update.effective_message.reply_text("Searching gifreels.com…")
+    status = await update.effective_message.reply_text("Searching…")
     context.user_data["results"] = {"query": query}
     await show_page(status, context, 0, first=True)
 
@@ -363,7 +492,7 @@ async def show_page(message, context: ContextTypes.DEFAULT_TYPE, page: int, firs
 
     try:
         await message.edit_text(
-            f"GifReels results for: {query}\n"
+            f"Results for: {query}\n"
             f"Page {page + 1} (results {start + 1}–{start + len(chunk)}). Tap a result to send it.",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
@@ -405,7 +534,7 @@ async def send_gif(context: ContextTypes.DEFAULT_TYPE, chat_id: int, item: dict)
     try:
         await context.bot.send_animation(
             chat_id=chat_id,
-            animation=InputFile(data, filename="gifreels.mp4"),
+            animation=InputFile(data, filename="gif.mp4"),
             caption=caption,
         )
         return True
@@ -475,7 +604,7 @@ async def inline_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     # next_offset makes Telegram request the next batch when the user scrolls to the bottom.
     next_offset = "" if (finished or not results) else str(next_start)
-    await safe_answer(inline_query, results, cache_time=30 if results else 3, next_offset=next_offset)
+    await safe_answer(inline_query, results, cache_time=5 if results else 3, next_offset=next_offset)
 
 
 async def safe_answer(inline_query, results, cache_time: int, next_offset: str = "") -> None:
@@ -536,9 +665,10 @@ async def main() -> None:
             "Render did not provide RENDER_EXTERNAL_URL. Deploy this as a Render Web Service."
         )
 
+    resolver = sources.DohResolver()
     session = aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=VERIFY_TIMEOUT),
-        connector=aiohttp.TCPConnector(limit=60, ttl_dns_cache=300),
+        connector=aiohttp.TCPConnector(limit=60, resolver=resolver, use_dns_cache=False),
         headers={"User-Agent": TELEGRAM_UA},
     )
 
@@ -548,6 +678,9 @@ async def main() -> None:
     telegram_app.add_handler(CommandHandler("help", start))
     telegram_app.add_handler(CommandHandler("search", search_command))
     telegram_app.add_handler(CommandHandler("debug", debug_command))
+    telegram_app.add_handler(CommandHandler(
+        ["myid", "sites", "addsite", "delsite", "dns", "export"], settings_command))
+    telegram_app.add_handler(CallbackQueryHandler(site_toggle, pattern=r"^site:"))
     telegram_app.add_handler(CallbackQueryHandler(result_callback, pattern=r"^(send|page):"))
     telegram_app.add_handler(InlineQueryHandler(inline_search))
     telegram_app.add_error_handler(on_error)
@@ -596,6 +729,7 @@ async def main() -> None:
         await telegram_app.stop()
         await telegram_app.shutdown()
         await session.close()
+        await resolver.close()
 
 
 if __name__ == "__main__":
