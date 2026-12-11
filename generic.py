@@ -9,7 +9,7 @@ import hashlib
 import ipaddress
 import re
 from html import unescape
-from urllib.parse import quote_plus, unquote, urljoin, urlparse, urlunparse
+from urllib.parse import quote_plus, unquote, unquote_plus, urljoin, urlparse, urlunparse
 
 from gifreels import slugify
 
@@ -272,3 +272,93 @@ def is_safe_url(url: str) -> bool:
     except ValueError:
         return True
     return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast)
+
+
+# --------------------------------------------------------------------------- #
+# /addsource helper: turn a link copied from the browser into a template
+# --------------------------------------------------------------------------- #
+SEARCH_PARAMS = {
+    "s", "q", "query", "search", "search_query", "search_text", "searchtext", "search_term", "searchterm",
+    "keyword", "keywords", "k", "kw", "key", "term", "terms", "text", "find", "tag", "tags",
+}
+PAGE_PARAMS = {"page", "paged", "pg", "pagenum", "page_num", "pagenumber", "pageno"}
+SEARCH_PATH_WORDS = {
+    "search", "tag", "tags", "niche", "niches", "category", "categories", "cat", "label", "labels",
+    "topic", "topics", "keyword", "keywords", "find", "s", "k",
+}
+PAGE_PATH_WORDS = {"page", "pages"}
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[\s_+-]+", " ", unquote_plus(text)).strip().casefold()
+
+
+def make_template(raw: str, word: str | None = None) -> tuple[str | None, str]:
+    """Link copied from the browser -> source template with {q}/{slug} and {page}.
+
+    Returns (template, note). template is None when the search word could not be found; note then says what
+    to do. `word` = the word that was searched on the site; it makes the match certain.
+    A link that already contains {q} or {slug} is kept as it is.
+    """
+    url = raw.strip().replace("&amp;", "&").replace("\\&", "&").split("#")[0]
+    if "://" not in url:
+        url = "https://" + url
+    match = re.match(r"(https?://[^/?]+)(/[^?]*)?(?:\?(.*))?$", url, re.I)
+    if not match:
+        return None, "That does not look like a web address. Copy it from the browser's address bar."
+    host, path, query = match.group(1), match.group(2) or "", match.group(3) or ""
+    parts = [p for p in query.split("&") if p]
+    segs = path.split("/")
+    word_norm = _norm(word) if word else None
+
+    found_search = "{q}" in url or "{slug}" in url
+    if not found_search:
+        # 1. a ?name=value parameter
+        for i, part in enumerate(parts):
+            key, eq, value = part.partition("=")
+            if not eq or not value or "{" in value:
+                continue
+            if (word_norm and _norm(value) == word_norm) or (not word_norm and key.lower() in SEARCH_PARAMS):
+                parts[i] = f"{key}={{q}}"
+                found_search = True
+                break
+    if not found_search:
+        # 2. a word inside the path: /niche/anal/
+        for i, seg in enumerate(segs):
+            if not seg or "{" in seg:
+                continue
+            if word_norm:
+                hit = _norm(seg) == word_norm
+            else:
+                hit = i > 0 and segs[i - 1].lower() in SEARCH_PATH_WORDS and not seg.isdigit()
+            if hit:
+                segs[i] = "{slug}"
+                found_search = True
+                break
+    if not found_search:
+        if word:
+            return None, f"I could not find “{word}” in that link. Search for that word on the site and copy the link again."
+        return None, (
+            "I could not tell which part of the link is the search word.\n"
+            "Add the word you searched at the end, for example:\n"
+            "/addsource mysite <link> anal"
+        )
+
+    # paging: ?page=2  or  /page/2/
+    if "{page}" not in url:
+        done = False
+        for i, part in enumerate(parts):
+            key, eq, value = part.partition("=")
+            if eq and key.lower() in PAGE_PARAMS and value.isdigit():
+                parts[i] = f"{key}={{page}}"
+                done = True
+                break
+        if not done:
+            for i in range(len(segs) - 1):
+                if segs[i].lower() in PAGE_PATH_WORDS and segs[i + 1].isdigit():
+                    segs[i + 1] = "{page}"
+                    break
+
+    new_path = "/".join(segs) or ("/" if parts else "")
+    template = host + new_path + ("?" + "&".join(parts) if parts else "")
+    return template, "ok"

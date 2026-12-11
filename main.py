@@ -37,6 +37,7 @@ from generic import (
     find_next_link,
     host_of,
     is_safe_url,
+    make_template,
     media_id,
     page_title,
     title_from_url,
@@ -841,10 +842,9 @@ def render_sources(admin: bool) -> tuple[str, InlineKeyboardMarkup | None]:
         lines += [
             "",
             "Tap a name to turn it on/off, 🗑 to delete it.",
-            "Add one: /addsource <name> <url>",
-            "The url is the site's search page with {q} where the search words go, e.g.",
-            "/addsource mysite https://example.com/search?q={q}",
-            "(optional {slug} = words-with-dashes, {page} = page number for endless scrolling)",
+            "Add one: search a word on the site, copy the link from the address bar and send",
+            "/addsource <any name> <link>      e.g.  /addsource mysite https://example.com/?s=anal",
+            "(if I can't find the search word, add it at the end: /addsource mysite <link> anal)",
             "",
             SAVE_HINT,
         ]
@@ -867,22 +867,37 @@ async def sources_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 @admin_only
 async def addsource_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if len(context.args) != 2:
+    if len(context.args) < 2:
         await update.effective_message.reply_text(
-            "Usage: /addsource <name> <url>\n"
-            "Example: /addsource mysite https://example.com/search?q={q}\n\n"
-            "{q} = search words, {slug} = words-with-dashes, {page} = page number (optional, enables "
-            "endless scrolling on that site)."
+            "Add a site in 3 steps:\n"
+            "1. Open the site in your browser and search a word, e.g. anal\n"
+            "2. Copy the link from the address bar\n"
+            "3. Send:  /addsource <any name> <the link>\n\n"
+            "Example:\n/addsource mysite https://example.com/?s=anal\n\n"
+            "If I can't find the search word in the link, add the word you searched at the end:\n"
+            "/addsource mysite https://example.com/gifs/anal anal"
         )
         return
-    error = SETTINGS.add_source(context.args[0], context.args[1])
+    name, link = context.args[0], context.args[1]
+    word = " ".join(context.args[2:]) or None
+    template, note = make_template(link, word)
+    if template is None:
+        await update.effective_message.reply_text(note)
+        return
+    error = SETTINGS.add_source(name, template)
     if error:
         await update.effective_message.reply_text(error)
         return
     reset_feeds()
+    paging = (
+        "page numbers (endless scrolling)" if "{page}" in template
+        else "the site's own \u201cNext\u201d link (endless scrolling if the site has one)"
+    )
     await update.effective_message.reply_text(
-        f"Added “{context.args[0].lower()}”. Check what it finds with /debug latina. "
-        "If its pages don't load, try /dns.\n\n" + SAVE_HINT
+        f"Added \u201c{name.lower()}\u201d.\n\n"
+        f"I read your link as:\n{template}\n\n"
+        f"Search word: {'{slug}' if '{slug}' in template else '{q}'} \u2705\nMore results via: {paging}\n\n"
+        "Test it with /debug anal (use a word the site has). If its pages don't load, try /dns.\n\n" + SAVE_HINT
     )
 
 

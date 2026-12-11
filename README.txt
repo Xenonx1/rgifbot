@@ -13,10 +13,12 @@ ADMIN SETUP (needed once)
 
 MANAGING SOURCES (admin only)
 /sources                  list; tap a name to turn it on/off, tap the bin to delete (asks to confirm)
-/addsource <name> <url>   add a website. <url> = that site's search page with {q} where the words go:
-                          /addsource mysite https://example.com/search?q={q}
-                          Other placeholders:  {slug} = words-with-dashes   {page} = page number
-                          (use {page} if the site has ?page=2 style paging -> endless scroll on that site)
+/addsource <name> <link>  add a website. Search a word on the site, copy the link from the browser's address
+                          bar and paste it:   /addsource mysite https://example.com/?s=anal
+                          The bot finds the search word and the page number itself and shows what it made.
+                          If it cannot find the word, add it at the end:  /addsource mysite <link> anal
+                          Category pages work too:  /addsource x https://site.com/niche/anal/
+                          (advanced: you can still write {q} {slug} {page} yourself)
 /delsource <name>         delete
 /debug <words>            per-source report: which URLs were opened, how many media links were found,
                           how many were usable, and why others were dropped. Use it after /addsource.
@@ -31,9 +33,9 @@ Works for normal HTML sites. It cannot read sites that build their pages with Ja
 behind a login/captcha, or media that is blocked unless the request comes from the site itself.
 
 ENDLESS SCROLL ON A SOURCE
-- Site has ?page=2 style paging:  put {page} in the URL  ->  /addsource x https://site.com/search?q={q}&page={page}
-- Site has /page/2/ style paging: /addsource x https://site.com/page/{page}/?s={q}
-- No {page}: the bot follows the site's own "Next" link (rel=next, "Next", ">>", class "next"...).
+- If the link you copied contains a page number (?page=2 or /page/2/) the bot turns it into {page}.
+- No page number in the link (copying page 1 is fine): the bot follows the site's own "Next" link
+  (rel=next, "Next", ">>", class "next"...).
 It stops when the site answers 404/410 (= past the last page), when two pages in a row bring nothing new
 (site ignores the page number), or after MAX_PAGES (default 200) / FEED_ITEMS_MAX (default 2000) results.
 
