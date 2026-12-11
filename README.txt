@@ -4,6 +4,8 @@ One bot, many websites. Results from every enabled source are mixed together.
 - Inline mode: @YourBot latina -> animated previews -> tap one -> sent to that chat.
 - /search <words> in a private chat: paged list (each button shows its source), tap to send.
 - Endless scroll: inline loads 30 more when you reach the bottom; /search "Next" keeps going.
+  The next batch is loaded in the background while you look at the current one.
+  The next batch is loaded in the background while you look at the current one.
 
 ADMIN SETUP (needed once)
 1. Send /myid to your bot -> it replies with your Telegram ID.
@@ -21,12 +23,36 @@ MANAGING SOURCES (admin only)
 The built-in source "gifreels" can be turned off or deleted like any other.
 
 HOW A NEW WEBSITE IS READ
-The bot opens the search page and collects every direct .mp4 / .gif / .gifv link in it. If the page has
-only a few, it opens the thumbnail cards (up to 10 per step) and takes the main video of each.
-Every file is checked (really an MP4/GIF? small enough for Telegram?) before it is shown.
+The bot opens the search page and collects every direct .mp4 / .gif / .gifv / .webm / .webp link in it. If
+the page has only a few, it opens the thumbnail cards (10 per step, the rest wait in a queue, none is lost)
+and takes the main file of each. Every file is checked (really a GIF/MP4/WebM/animated WebP? small enough?)
+before it is shown. Still pictures (normal .webp thumbnails) are recognised and skipped.
 Works for normal HTML sites. It cannot read sites that build their pages with JavaScript only, sites
 behind a login/captcha, or media that is blocked unless the request comes from the site itself.
-Telegram only plays MP4 (H.264) and GIF; .webm is ignored.
+
+ENDLESS SCROLL ON A SOURCE
+- Site has ?page=2 style paging:  put {page} in the URL  ->  /addsource x https://site.com/search?q={q}&page={page}
+- Site has /page/2/ style paging: /addsource x https://site.com/page/{page}/?s={q}
+- No {page}: the bot follows the site's own "Next" link (rel=next, "Next", ">>", class "next"...).
+It stops when the site answers 404/410 (= past the last page), when two pages in a row bring nothing new
+(site ignores the page number), or after MAX_PAGES (default 200) / FEED_ITEMS_MAX (default 2000) results.
+
+FILE SIZE
+Default maximum is 50 MB = the most Telegram lets a bot upload. Files up to 20 MB are sent by URL, bigger
+ones are downloaded and uploaded by the bot. Inline previews work best below ~1 MB, so small files are
+listed first. MAX_GIF_MB can only LOWER the limit (e.g. 10); values above 50 are capped at 50.
+
+WEBP / WEBM CONVERSION
+Telegram only plays GIF and silent MP4, so .webm and animated .webp are converted to H.264 MP4 on the fly:
+- /search: the bot converts the file and uploads it.
+- inline: the result points to https://<your-app>/c/<signature>/<token>.mp4 on the bot's own web server. When
+  Telegram opens it, the bot downloads the original, converts it (first time only), caches it and serves it.
+  The address is signed, so the endpoint can only fetch links the bot found itself.
+Needs ffmpeg: the imageio-ffmpeg package in requirements.txt brings its own (nothing to install on Render).
+/debug shows "WebP/WebM converter: on/off". Clips are scaled down to 720 px wide and cut at 60 s.
+Optional env: CONVERT_MAX_WIDTH (720), CONVERT_CRF (27, lower = better quality), CONVERT_CONCURRENCY (2),
+CONVERT_CACHE_MB (300), CONVERT_SRC_MB (50), CONVERT_DIR, FFMPEG_BIN. On Render's free plan keep
+CONVERT_CONCURRENCY at 1 or 2: converting is CPU heavy.
 
 DNS (admin only) - for sites that do not load
 /dns                      shows the current DNS; buttons for Cloudflare / Google / Quad9 / system default
@@ -44,8 +70,9 @@ It is used whenever the file is missing. (Optional: DNS_SERVERS=1.1.1.1,8.8.8.8 
 RENDER
 - Build: pip install -r requirements.txt   Start: python main.py   Health: /health
 - Env: BOT_TOKEN (required), ADMIN_IDS, BOT_SETTINGS, DNS_SERVERS, GIFREELS_SEARCH_URL, MAX_GIF_MB
-  (default 5, use 1 for strict), KEEP_ALIVE=0, LOG_LEVEL, SETTINGS_FILE (path, e.g. on a Render disk).
-- Deploy: replace repo files with ALL files here (main.py, generic.py, settings.py, gifreels.py,
+  (default 50 = Telegram's maximum), MAX_PAGES (200), FEED_ITEMS_MAX (2000), PREFETCH=0 (turn off background
+  loading), KEEP_ALIVE=0, LOG_LEVEL, SETTINGS_FILE (path, e.g. on a Render disk), plus the CONVERT_* ones above.
+- Deploy: replace repo files with ALL files here (main.py, generic.py, convert.py, settings.py, gifreels.py,
   requirements.txt, render.yaml, .python-version), push, then Manual Deploy > Clear build cache & deploy.
-  requirements.txt changed (aiodns is new) so the build cache must be cleared.
+  requirements.txt changed (Pillow and imageio-ffmpeg are new) so the build cache must be cleared.
 - BotFather: /setinline must be enabled.

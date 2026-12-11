@@ -29,11 +29,14 @@ from telegram.ext import (
     InlineQueryHandler,
 )
 
+import convert
 from generic import (
     build_url,
     detail_links,
     extract_media,
+    find_next_link,
     host_of,
+    is_safe_url,
     media_id,
     page_title,
     title_from_url,
@@ -67,14 +70,22 @@ GIFREELS_TEMPLATES = [
 EXPAND_BATCH = 6                # gifreels: GIF pages opened per growth step ("Related" lists)
 DETAIL_BATCH = 10               # generic sources: detail pages opened per step
 MIN_DIRECT = 4                  # generic sources: open detail pages if the listing has fewer direct files
-MAX_PAGES = 20                  # generic sources with {page}: stop after this many pages
+MAX_PAGES = int(os.getenv("MAX_PAGES", "200"))          # generic sources: stop after this many listing pages
+FEED_ITEMS_MAX = int(os.getenv("FEED_ITEMS_MAX", "2000"))  # one search never grows beyond this many results
+PREFETCH = os.getenv("PREFETCH", "1") != "0"           # load the next batch in the background (smoother scrolling)
+PREFETCH_BUDGET = 10.0
+CONVERT_PREFETCH = 8             # webp/webm results converted ahead of time per batch
+CONVERT_PAGE_CAP = 40            # webp/webm candidates checked per listing page (most .webp are still images)
 INLINE_CHUNK = 30               # results per inline batch (Telegram max 50)
 FEED_TTL = 1800
 FEED_MAX = 100
 
-SMALL_BYTES = 1024 * 1024        # Telegram's documented inline limit (1 MB)
-MAX_BYTES = int(float(os.getenv("MAX_GIF_MB", "5")) * 1024 * 1024)
-DOWNLOAD_LIMIT = 20 * 1024 * 1024
+SMALL_BYTES = 1024 * 1024        # Telegram's documented inline preview size (1 MB): smaller files are listed first
+TELEGRAM_UPLOAD_MAX = 50 * 1024 * 1024   # the most a bot can upload
+# Biggest file accepted. Default = the Telegram maximum (50 MB); MAX_GIF_MB can only lower it.
+MAX_BYTES = min(int(float(os.getenv("MAX_GIF_MB", "50")) * 1024 * 1024), TELEGRAM_UPLOAD_MAX)
+URL_SEND_LIMIT = 20 * 1024 * 1024        # Telegram fetches URLs up to 20 MB itself; bigger files are uploaded
+DOWNLOAD_LIMIT = MAX_BYTES
 
 VERIFY_CONCURRENCY = 20
 VERIFY_TIMEOUT = 4
@@ -186,10 +197,13 @@ async def fetch_listing(session, url: str, fails: Counter, deadline: float):
 # Check that each media file really exists and is small enough for Telegram
 # --------------------------------------------------------------------------- #
 async def verify_media(session, sem, cand: dict, fails: Counter) -> dict | None:
+    """Check the ORIGINAL file (src_url / src_kind). Converted candidates (webp/webm) are served as MP4 later."""
+    src_url = cand.get("src_url", cand["media_url"])
+    src_kind = cand.get("src_kind", cand["kind"])
     try:
         async with sem:
             async with session.get(
-                cand["media_url"],
+                src_url,
                 headers={"User-Agent": TELEGRAM_UA, "Range": "bytes=0-1023", "Accept": "*/*"},
                 max_redirects=3,
             ) as resp:
@@ -197,13 +211,26 @@ async def verify_media(session, sem, cand: dict, fails: Counter) -> dict | None:
                     fails[f"media_http_{resp.status}"] += 1
                     return None
                 try:
-                    head = await resp.content.readexactly(12)
-                except asyncio.IncompleteReadError:
+                    head = await resp.content.readexactly(32)
+                except asyncio.IncompleteReadError as exc:
+                    head = exc.partial
+                if len(head) < 12:
                     fails["media_empty"] += 1
                     return None
-                if cand["kind"] == "gif":
+                if src_kind == "gif":
                     if head[:4] != b"GIF8":
                         fails["media_not_gif"] += 1
+                        return None
+                elif src_kind == "webp":
+                    if convert.sniff(head) != "webp":
+                        fails["media_not_webp"] += 1
+                        return None
+                    if not convert.webp_is_animated(head):
+                        fails["webp_not_animated"] += 1     # a normal still picture / thumbnail
+                        return None
+                elif src_kind == "webm":
+                    if convert.sniff(head) != "webm":
+                        fails["media_not_webm"] += 1
                         return None
                 elif head[4:8] != b"ftyp":
                     fails["media_not_mp4"] += 1
@@ -217,10 +244,14 @@ async def verify_media(session, sem, cand: dict, fails: Counter) -> dict | None:
                 elif resp.content_length is not None:
                     size = resp.content_length
 
-                if size is not None and size > MAX_BYTES:
+                limit = convert.MAX_SRC_BYTES if cand.get("convert") else MAX_BYTES
+                if size is not None and size > limit:
                     fails["media_too_big"] += 1
                     return None
-                rank = 1 if size is None else (0 if size <= SMALL_BYTES else 2)
+                if cand.get("convert"):
+                    rank = 1                                 # final size unknown until converted
+                else:
+                    rank = 1 if size is None else (0 if size <= SMALL_BYTES else 2)
                 return {**cand, "size": size, "rank": rank}
     except asyncio.TimeoutError:
         fails["media_timeout"] += 1
@@ -270,8 +301,13 @@ class SrcState:
         self.exhausted = False
         self.queue: deque[str] = deque()   # gifreels: GIF pages we can still open for "Related"
         self.opened: set[str] = set()      # generic: detail pages already opened
-        self.page = 0                      # generic: last {page} fetched
+        self.queued: set[str] = set()      # generic: detail pages ever put in `pending`
+        self.pending: deque[dict] = deque()  # generic: thumbnail cards found but not opened yet
+        self.visited: set[str] = set()     # generic: listing pages already fetched
+        self.next_url: str | None = None   # generic without {page}: the site's own "next" link
+        self.page = 0                      # generic: listing pages fetched so far
         self.fail = 0                      # consecutive failed page loads
+        self.stale = 0                     # consecutive listing pages that had nothing new
 
 
 class Feed:
@@ -283,6 +319,7 @@ class Feed:
         self.states = [SrcState(s) for s in sources]
         self.exhausted = not self.states
         self.lock = asyncio.Lock()
+        self.prefetching = False
         self.created = time.monotonic()
 
 
@@ -347,58 +384,106 @@ async def grow_gifreels(session, query, st: SrcState, feed: Feed, deadline, fail
 
 
 async def grow_generic(session, query, st: SrcState, feed: Feed, deadline, fails, stats) -> list[dict]:
+    """One step for a generic source = (a new listing page, if no thumbnail cards are waiting) + one batch of cards.
+
+    Endless scrolling: pages come from the {page} placeholder or, without one, from the site's own "next" link.
+    Cards found on a page are queued, so none is lost when a page has more than DETAIL_BATCH of them.
+    """
     loop = asyncio.get_running_loop()
+    converting = convert.ready()
     paged = "{page}" in st.url
-    st.page += 1
-    url = build_url(st.url, query, st.page)
-    html, status = await fetch_listing(session, url, fails, deadline)
-    media = extract_media(html, url) if html else []
-    stats.append({"kind": "fetch", "source": st.name, "url": url, "status": status, "links": len(media)})
-
-    if html is None:
-        st.page -= 1
-        st.fail += 1
-        if st.fail >= 2:
-            st.exhausted = True
-        return []
-    st.fail = 0
-
     cands: list[dict] = []
+    convert_budget = CONVERT_PAGE_CAP
 
-    def add(media_link: str, kind: str, title: str) -> None:
+    def add(media_link: str, kind: str, title: str) -> bool:
+        nonlocal convert_budget
         if media_link in feed.seen:
-            return
+            return False
         feed.seen.add(media_link)
+        if kind in ("webm", "webp"):
+            proxy = convert.proxy_url(media_link) if converting and is_safe_url(media_link) else None
+            if proxy is None or convert_budget <= 0:
+                return False
+            convert_budget -= 1
+            cands.append({
+                "id": media_id(media_link), "title": title or "GIF", "media_url": proxy,
+                "src_url": media_link, "src_kind": kind, "kind": "mp4", "convert": True,
+                "source": st.name, "order": len(cands),
+            })
+            return True
         cands.append({
             "id": media_id(media_link), "title": title or "GIF", "media_url": media_link,
             "kind": kind, "source": st.name, "order": len(cands),
         })
+        return True
 
-    for m in media:
-        add(m["url"], m["kind"], title_from_url(m["url"], ""))
+    # 1. Need a new listing page? (only when no thumbnail cards are waiting to be opened)
+    if not st.pending:
+        if paged:
+            url = build_url(st.url, query, st.page + 1)
+        elif st.page == 0:
+            url = build_url(st.url, query, 1)
+        else:
+            url = st.next_url
+        if not url or url in st.visited:
+            st.exhausted = True
+            return []
 
-    # Few direct files on the listing -> open the thumbnail cards and take the main file of each.
-    if len(media) < MIN_DIRECT and deadline - loop.time() > 2.5:
-        links = [l for l in detail_links(html, url) if l["url"] not in st.opened][:DETAIL_BATCH]
-        pages = await asyncio.gather(*(fetch_listing(session, l["url"], fails, deadline) for l in links))
+        html, status = await fetch_listing(session, url, fails, deadline)
+        media = extract_media(html, url, converting) if html else []
+        stats.append({"kind": "fetch", "source": st.name, "url": url, "status": status, "links": len(media)})
+
+        if html is None:
+            if status in (404, 410):           # past the last page: that is the normal end of the results
+                st.exhausted = True
+            else:
+                st.fail += 1
+                if st.fail >= 2:
+                    st.exhausted = True
+            return []
+        st.fail = 0
+        st.page += 1
+        st.visited.add(url)
+        if not paged:
+            st.next_url = find_next_link(html, url)
+
+        new_direct = sum(add(m["url"], m["kind"], title_from_url(m["url"], "")) for m in media)
+        new_cards = 0
+        if len(media) < MIN_DIRECT:            # mostly thumbnails -> open the cards for the real file
+            for link in detail_links(html, url):
+                if link["url"] not in st.opened and link["url"] not in st.queued:
+                    st.queued.add(link["url"])
+                    st.pending.append(link)
+                    new_cards += 1
+        st.stale = 0 if (new_direct or new_cards) else st.stale + 1
+
+    # 2. Open one batch of cards
+    if st.pending and deadline - loop.time() > 2.5:
+        batch = [st.pending.popleft() for _ in range(min(DETAIL_BATCH, len(st.pending)))]
+        pages = await asyncio.gather(*(fetch_listing(session, l["url"], fails, deadline) for l in batch))
         with_media = 0
-        for link, (page_html, _status) in zip(links, pages):
+        for link, (page_html, _status) in zip(batch, pages):
             st.opened.add(link["url"])
             if not page_html:
                 continue
-            for m in extract_media(page_html, link["url"]):
+            for m in extract_media(page_html, link["url"], converting):
                 if m["url"] not in feed.seen:
                     title = page_title(page_html) or link["title"] or title_from_url(m["url"], "")
-                    add(m["url"], m["kind"], title)
-                    with_media += 1
-                    break
-        stats.append({"kind": "detail", "source": st.name, "opened": len(links), "with_media": with_media})
+                    if add(m["url"], m["kind"], title):
+                        with_media += 1
+                        break
+        stats.append({"kind": "detail", "source": st.name, "opened": len(batch), "with_media": with_media})
 
     verified = await verify_many(session, cands, deadline, len(cands), fails)
     verified.sort(key=lambda v: (v["rank"], v["order"]))
+    if converting:
+        convert.prefetch(session, [v["src_url"] for v in verified if v.get("convert")][:CONVERT_PREFETCH])
 
-    if not paged or not cands or st.page >= MAX_PAGES:
-        st.exhausted = True
+    # 3. More to come? Cards still queued, or another listing page (two stale pages in a row = the end).
+    if not st.pending:
+        has_next = (paged or bool(st.next_url)) and st.stale < 2 and st.page < MAX_PAGES
+        if not has_next:
+            st.exhausted = True
     return verified
 
 
@@ -423,7 +508,7 @@ async def grow(session, query: str, feed: Feed, deadline: float, fails: Counter,
 
     batches = await asyncio.gather(*(run(st) for st in live))
     feed.items.extend(interleave(list(batches)))
-    if all(st.exhausted for st in feed.states):
+    if all(st.exhausted for st in feed.states) or len(feed.items) >= FEED_ITEMS_MAX:
         feed.exhausted = True
 
 
@@ -445,12 +530,13 @@ async def get_range(session, query: str, start: int, count: int, budget: float, 
     if stats is None:
         stats = []
 
-    async with feed.lock:
-        deadline = loop.time() + budget
-        while len(feed.items) < start + count and not feed.exhausted:
-            if deadline - loop.time() < 2.0:
-                break
-            await grow(session, query, feed, deadline, fails, stats)
+    deadline = loop.time() + budget          # counted from now, so waiting for another request's lock uses it up
+    if len(feed.items) < start + count and not feed.exhausted:
+        async with feed.lock:
+            while len(feed.items) < start + count and not feed.exhausted:
+                if deadline - loop.time() < 2.0:
+                    break
+                await grow(session, query, feed, deadline, fails, stats)
 
     chunk = feed.items[start:start + count]
     finished = feed.exhausted and start + count >= len(feed.items)
@@ -459,6 +545,26 @@ async def get_range(session, query: str, start: int, count: int, budget: float, 
     stats.append({"kind": "feed", "loaded": len(feed.items), "exhausted": feed.exhausted,
                   "fails": dict(fails)})
     return chunk, start + len(chunk), finished
+
+
+def schedule_prefetch(query: str, start: int, count: int) -> None:
+    """Endless scrolling: load the NEXT batch in the background so it is ready when the user gets there."""
+    feed = FEEDS.get(query.casefold())
+    if not PREFETCH or feed is None or feed.exhausted or feed.prefetching or len(feed.items) >= start + count:
+        return
+    feed.prefetching = True
+
+    async def run() -> None:
+        try:
+            await get_range(NET.session, query, start, count, PREFETCH_BUDGET)
+        except Exception:
+            log.exception("Prefetch failed for %r", query)
+        finally:
+            feed.prefetching = False
+
+    task = asyncio.create_task(run())
+    BACKGROUND.add(task)
+    task.add_done_callback(BACKGROUND.discard)
 
 
 def reset_feeds() -> None:
@@ -530,6 +636,7 @@ async def show_page(message, context: ContextTypes.DEFAULT_TYPE, page: int, firs
         nav.append(InlineKeyboardButton("‹ Previous", callback_data=f"page:{page - 1}"))
     if not finished:
         nav.append(InlineKeyboardButton("Next ›", callback_data=f"page:{page + 1}"))
+        schedule_prefetch(query, start_at + PAGE_SIZE, PAGE_SIZE)
     if nav:
         keyboard.append(nav)
 
@@ -546,14 +653,14 @@ async def show_page(message, context: ContextTypes.DEFAULT_TYPE, page: int, firs
 async def download_media(session: aiohttp.ClientSession, url: str) -> bytes | None:
     try:
         async with session.get(
-            url, timeout=aiohttp.ClientTimeout(total=30), max_redirects=3
+            url, timeout=aiohttp.ClientTimeout(total=90), max_redirects=3
         ) as resp:
             if resp.status != 200:
                 return None
             if resp.content_length and resp.content_length > DOWNLOAD_LIMIT:
                 return None
             buf = bytearray()
-            async for chunk in resp.content.iter_chunked(65536):
+            async for chunk in resp.content.iter_chunked(256 * 1024):
                 buf += chunk
                 if len(buf) > DOWNLOAD_LIMIT:
                     return None
@@ -563,13 +670,38 @@ async def download_media(session: aiohttp.ClientSession, url: str) -> bytes | No
         return None
 
 
+# Uploading up to 50 MB needs far more patience than the library's 5 s default.
+UPLOAD_TIMEOUTS = {"read_timeout": 180, "write_timeout": 180, "connect_timeout": 20, "pool_timeout": 20}
+
+
 async def send_gif(context: ContextTypes.DEFAULT_TYPE, chat_id: int, item: dict) -> bool:
     caption = (item.get("title") or "")[:900] or None
-    try:
-        await context.bot.send_animation(chat_id=chat_id, animation=item["media_url"], caption=caption)
-        return True
-    except TelegramError as exc:
-        log.info("Telegram could not fetch the URL (%s); uploading the file instead", exc)
+
+    # webp / webm: convert (or take the cached MP4) and upload it ourselves.
+    if item.get("convert"):
+        path, reason = await convert.get_converted(NET.session, item["src_url"])
+        if path is None:
+            log.info("Conversion of %s failed: %s", item["src_url"], reason)
+            return False
+        try:
+            data = await asyncio.to_thread(path.read_bytes)
+            await context.bot.send_animation(
+                chat_id=chat_id, animation=InputFile(data, filename=f"{item['source']}.mp4"),
+                caption=caption, **UPLOAD_TIMEOUTS,
+            )
+            return True
+        except TelegramError:
+            log.exception("Uploading the converted file failed")
+            return False
+
+    # Telegram can fetch URLs up to 20 MB by itself; bigger (or failed) ones are downloaded and uploaded.
+    size = item.get("size")
+    if size is None or size <= URL_SEND_LIMIT:
+        try:
+            await context.bot.send_animation(chat_id=chat_id, animation=item["media_url"], caption=caption)
+            return True
+        except TelegramError as exc:
+            log.info("Telegram could not fetch the URL (%s); uploading the file instead", exc)
 
     data = await download_media(NET.session, item["media_url"])
     if not data:
@@ -579,6 +711,7 @@ async def send_gif(context: ContextTypes.DEFAULT_TYPE, chat_id: int, item: dict)
             chat_id=chat_id,
             animation=InputFile(data, filename=f"{item['source']}.{'gif' if item['kind'] == 'gif' else 'mp4'}"),
             caption=caption,
+            **UPLOAD_TIMEOUTS,
         )
         return True
     except TelegramError:
@@ -652,6 +785,8 @@ async def inline_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     # next_offset makes Telegram request the next batch when the user scrolls to the bottom.
     next_offset = "" if (finished or not results) else str(next_start)
+    if next_offset:
+        schedule_prefetch(query, next_start, INLINE_CHUNK)
     await safe_answer(inline_query, results, cache_time=30 if results else 3, next_offset=next_offset)
 
 
@@ -925,6 +1060,8 @@ async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"Query: {query}",
         f"Sources: {', '.join(s['name'] for s in SETTINGS.enabled_sources()) or 'none enabled'}",
         f"DNS: {', '.join(NET.dns) if NET.dns else 'system default'}",
+        f"WebP/WebM converter: {convert.status_text()}",
+        f"Max file size: {MAX_BYTES // (1024 * 1024)} MB",
         f"Returned: {len(chunk)} (feed finished: {'yes' if finished else 'no'})",
     ]
     for e in stats[:30]:
@@ -960,6 +1097,17 @@ async def process_update_safely(app: Application, update: Update) -> None:
         await app.process_update(update)
     except Exception:
         log.exception("Could not process Telegram update")
+
+
+async def converted_file(request: web.Request) -> web.StreamResponse:
+    """GET /c/<signature>/<token>.mp4 : the MP4 version of a webp/webm that the bot found (converted on first use)."""
+    src = convert.decode_token(request.match_info["sig"], request.match_info["name"])
+    if not src or not is_safe_url(src):
+        return web.Response(status=404, text="not found")
+    path, reason = await convert.get_converted(NET.session, src)
+    if path is None:
+        return web.Response(status=504 if reason == "timeout" else 502, text=f"conversion failed: {reason}")
+    return web.FileResponse(path, headers={"Content-Type": "video/mp4", "Cache-Control": "public, max-age=3600"})
 
 
 async def telegram_webhook(request: web.Request) -> web.Response:
@@ -1012,6 +1160,7 @@ async def main() -> None:
         log.warning("ADMIN_IDS is not set: nobody can manage sources or DNS. Send /myid to the bot.")
 
     await NET.start(SETTINGS.dns)
+    convert.configure(BOT_TOKEN, RENDER_URL, MAX_BYTES)
 
     telegram_app = Application.builder().token(BOT_TOKEN).build()
     telegram_app.add_handler(CommandHandler("start", start))
@@ -1043,6 +1192,7 @@ async def main() -> None:
     web_app.router.add_get("/", health)
     web_app.router.add_get("/health", health)
     web_app.router.add_post(webhook_path, telegram_webhook)
+    web_app.router.add_get("/c/{sig}/{name}", converted_file)
 
     runner = web.AppRunner(web_app)
     await runner.setup()

@@ -1,7 +1,7 @@
 """Pure helpers for scraping ANY gif site (no network, no third-party imports).
 
 A "generic" source is just a search URL template. The bot opens it, then:
-  1. collects direct .mp4 / .gif / .gifv links found anywhere in the page, and
+  1. collects direct .mp4 / .gif / .gifv links (and, when the converter is on, .webm / .webp) found in the page, and
   2. if that gives only a few, opens the thumbnail-card links (detail pages) and
      collects the main media file from each of them.
 """
@@ -15,12 +15,12 @@ from gifreels import slugify
 
 # Absolute / protocol-relative links:  "https://cdn.x.com/a.mp4"  or  "//cdn.x.com/a.gif?x=1"
 ABS_RE = re.compile(
-    r"""["'(=\s,]((?:https?:)?//[^\s"'<>()]+?\.(?:mp4|gifv|gif)(?:\?[^\s"'<>()]*)?)(?=["')\s<>,;#])""",
+    r"""["'(=\s,]((?:https?:)?//[^\s"'<>()]+?\.(?:mp4|gifv|gif|webm|webp)(?:\?[^\s"'<>()]*)?)(?=["')\s<>,;#])""",
     re.I,
 )
 # Relative links, only when quoted:  src="/media/a.mp4"  src="a.gif"
 REL_RE = re.compile(
-    r"""["'(=]((?:\.{0,2}/)?[\w%+~@.-]+(?:/[\w%+~@.-]+)*\.(?:mp4|gifv|gif)(?:\?[^\s"'<>()]*)?)(?=["')])""",
+    r"""["'(=]((?:\.{0,2}/)?[\w%+~@.-]+(?:/[\w%+~@.-]+)*\.(?:mp4|gifv|gif|webm|webp)(?:\?[^\s"'<>()]*)?)(?=["')])""",
     re.I,
 )
 JUNK_PARTS = (
@@ -94,14 +94,19 @@ def host_of(url: str) -> str:
     return (urlparse(url).hostname or "").lower()
 
 
-def extract_media(html: str, base_url: str) -> list[dict]:
-    """Every direct mp4/gif link in the page, in page order -> [{'url', 'kind'}]."""
+def extract_media(html: str, base_url: str, convertible: bool = False) -> list[dict]:
+    """Every direct media link in the page, in page order -> [{'url', 'kind'}].
+
+    kind is 'gif' or 'mp4'; with convertible=True also 'webm' / 'webp' (the bot converts those to MP4).
+    A .webm/.webp that sits next to an .mp4/.gif of the same name is dropped (it is the same clip).
+    """
     text = html.replace("\\/", "/").replace("\\u002F", "/").replace("\\u0026", "&")
     hits: list[tuple[int, str]] = []
     for rx in (ABS_RE, REL_RE):
         hits.extend((m.start(1), m.group(1)) for m in rx.finditer(text))
     hits.sort()
 
+    allowed = ("mp4", "gifv", "gif") + (("webm", "webp") if convertible else ())
     out: list[dict] = []
     seen: set[str] = set()
     for _, raw in hits:
@@ -111,14 +116,18 @@ def extract_media(html: str, base_url: str) -> list[dict]:
         path = parsed.path
         lower = path.lower()
         ext = lower.rsplit(".", 1)[-1]
-        if ext not in ("mp4", "gifv", "gif") or any(j in lower for j in JUNK_PARTS):
+        if ext not in allowed or any(j in lower for j in JUNK_PARTS):
             continue
         if ext == "gifv":  # imgur-style: the real file is the .mp4 next to it
             path, ext = path[:-5] + ".mp4", "mp4"
         url = urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, parsed.query, ""))
         if url not in seen:
             seen.add(url)
-            out.append({"url": url, "kind": "gif" if ext == "gif" else "mp4"})
+            out.append({"url": url, "kind": ext if ext in ("webm", "webp") else ("gif" if ext == "gif" else "mp4")})
+
+    if convertible:
+        direct = {u["url"].rsplit(".", 1)[0] for u in out if u["kind"] in ("gif", "mp4")}
+        out = [u for u in out if u["kind"] in ("gif", "mp4") or u["url"].rsplit(".", 1)[0] not in direct]
     return out
 
 
@@ -185,3 +194,81 @@ def title_from_url(url: str, fallback: str = "GIF") -> str:
     if letters < 3 or (" " not in name and len(name) > 24):
         return fallback
     return name[:100]
+
+
+# --------------------------------------------------------------------------- #
+# Pagination without a {page} placeholder: follow the site's own "next" link
+# --------------------------------------------------------------------------- #
+LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.I)
+REL_ATTR_RE = re.compile(r"""\brel=["']([^"']*)["']""", re.I)
+CLASS_ATTR_RE = re.compile(r"""\bclass=["']([^"']*)["']""", re.I)
+LABEL_ATTR_RE = re.compile(r"""\b(?:aria-label|title)=["']([^"']*)["']""", re.I)
+NEXT_CLASS_RE = re.compile(r"(?:^|[\s_-])next(?:$|[\s_-])")
+NEXT_WORD_RE = re.compile(r"\bnext\b")
+NEXT_TEXTS = {
+    "next", "next page", "next »", "next ›", "next >", "next →", "»", "›", ">", ">>", "→", "older",
+    "older posts", "load more", "more", "show more", "next ▸", "next ▶",
+}
+
+
+def find_next_link(html: str, base_url: str) -> str | None:
+    """URL of the 'next page' of a listing (rel=next, 'Next', '»', class 'next'...), or None."""
+    base_host = host_of(base_url).removeprefix("www.")
+    base_clean = base_url.split("#")[0]
+
+    def usable(href: str | None) -> str | None:
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            return None
+        parsed = urlparse(urljoin(base_url, unescape(href).strip()))
+        if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower().removeprefix("www.") != base_host:
+            return None
+        url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, ""))
+        return None if url == base_clean else url
+
+    # 1. <link rel="next" href="..."> in the head
+    for tag in LINK_TAG_RE.findall(html):
+        rel = REL_ATTR_RE.search(tag)
+        if rel and "next" in rel.group(1).lower().split():
+            href = HREF_RE.search(tag)
+            found = usable(href.group(1) if href else None)
+            if found:
+                return found
+    # 2. <a rel="next"> wins at once; otherwise the first link that is labelled like a "next" button
+    fallback: str | None = None
+    for match in A_RE.finditer(html):
+        attrs, inner = match.group(1), match.group(2)
+        href = HREF_RE.search(attrs)
+        if not href:
+            continue
+        rel = REL_ATTR_RE.search(attrs)
+        if rel and "next" in rel.group(1).lower().split():
+            found = usable(href.group(1))
+            if found:
+                return found
+        if fallback is not None:
+            continue
+        cls = CLASS_ATTR_RE.search(attrs)
+        label = LABEL_ATTR_RE.search(attrs)
+        is_next = (
+            _clean(inner).lower() in NEXT_TEXTS
+            or bool(cls and NEXT_CLASS_RE.search(cls.group(1).lower()))
+            or bool(label and NEXT_WORD_RE.search(label.group(1).lower()))
+        )
+        if is_next:
+            fallback = usable(href.group(1))
+    return fallback
+
+
+def is_safe_url(url: str) -> bool:
+    """False for localhost / private IPs (the converter downloads URLs it found in web pages)."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        return False
+    if host == "localhost" or host.endswith((".local", ".internal")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast)
