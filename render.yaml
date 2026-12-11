@@ -9,7 +9,9 @@ services:
     envVars:
       - key: BOT_TOKEN
         sync: false
-      - key: OWNER_ID
+      - key: ADMIN_IDS
         sync: false
-      - key: SITES_CONFIG
+      - key: BOT_SETTINGS
+        sync: false
+      - key: DNS_SERVERS
         sync: false

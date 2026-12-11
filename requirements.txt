@@ -1,2 +1,4 @@
 python-telegram-bot==21.10
 aiohttp==3.11.11
+aiodns==3.2.0
+pycares<5

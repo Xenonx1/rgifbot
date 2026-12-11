@@ -1,0 +1,187 @@
+"""Pure helpers for scraping ANY gif site (no network, no third-party imports).
+
+A "generic" source is just a search URL template. The bot opens it, then:
+  1. collects direct .mp4 / .gif / .gifv links found anywhere in the page, and
+  2. if that gives only a few, opens the thumbnail-card links (detail pages) and
+     collects the main media file from each of them.
+"""
+import hashlib
+import ipaddress
+import re
+from html import unescape
+from urllib.parse import quote_plus, unquote, urljoin, urlparse, urlunparse
+
+from gifreels import slugify
+
+# Absolute / protocol-relative links:  "https://cdn.x.com/a.mp4"  or  "//cdn.x.com/a.gif?x=1"
+ABS_RE = re.compile(
+    r"""["'(=\s,]((?:https?:)?//[^\s"'<>()]+?\.(?:mp4|gifv|gif)(?:\?[^\s"'<>()]*)?)(?=["')\s<>,;#])""",
+    re.I,
+)
+# Relative links, only when quoted:  src="/media/a.mp4"  src="a.gif"
+REL_RE = re.compile(
+    r"""["'(=]((?:\.{0,2}/)?[\w%+~@.-]+(?:/[\w%+~@.-]+)*\.(?:mp4|gifv|gif)(?:\?[^\s"'<>()]*)?)(?=["')])""",
+    re.I,
+)
+JUNK_PARTS = (
+    "sprite", "logo", "icon", "avatar", "favicon", "banner", "/ads/", "adserver", "placeholder",
+    "loading", "spinner", "button", "emoji", "flag", "pixel", "spacer", "blank", "track",
+    "1x1", "beacon",
+)
+SKIP_PATHS = (
+    "/tag/", "/tags", "/category", "/categories", "/search", "/page/", "/login", "/register",
+    "/signup", "/sign-up", "/user/", "/users", "/about", "/contact", "/terms", "/privacy",
+    "/dmca", "/2257", "/cdn-cgi/", "/feed", "/rss",
+)
+STATIC_EXT = (
+    ".jpg", ".jpeg", ".png", ".webp", ".svg", ".css", ".js", ".ico", ".mp4", ".gif", ".gifv",
+    ".webm", ".pdf", ".zip", ".xml", ".json", ".txt",
+)
+
+A_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.S | re.I)
+HREF_RE = re.compile(r"""href=["']([^"']+)["']""", re.I)
+TITLE_ATTR_RE = re.compile(r"""\btitle=["']([^"']*)["']""", re.I)
+ALT_RE = re.compile(r"""\balt=["']([^"']*)["']""", re.I)
+MEDIA_TAG_RE = re.compile(r"<(?:img|video|source)\b", re.I)
+TAGS_RE = re.compile(r"<[^>]+>")
+OG_TITLE_RE = re.compile(
+    r"""<meta[^>]+property=["']og:title["'][^>]*content=["']([^"']*)["']"""
+    r"""|<meta[^>]+content=["']([^"']*)["'][^>]*property=["']og:title["']""",
+    re.I,
+)
+TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
+
+
+def build_url(template: str, query: str, page: int = 1) -> str:
+    """Fill {q} (url-encoded words), {slug} (words-with-dashes) and {page} into a template."""
+    return (
+        template.replace("{slug}", slugify(query))
+        .replace("{q}", quote_plus(query))
+        .replace("{page}", str(page))
+    )
+
+
+def media_id(url: str) -> str:
+    """Short stable id for a media URL (used as the inline result id)."""
+    return hashlib.sha1(url.encode()).hexdigest()[:24]
+
+
+def check_template(url: str) -> str | None:
+    """Return an error message if the URL is not a usable source template, else None."""
+    if len(url) > 300 or any(ch.isspace() for ch in url):
+        return "The URL must be under 300 characters and contain no spaces."
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return "The URL must start with http:// or https://"
+    if "{q}" not in url and "{slug}" not in url:
+        return (
+            "The URL must contain {q} (the search words) or {slug} (search-words-with-dashes), "
+            "for example https://example.com/search?q={q}"
+        )
+    host = parsed.hostname.lower()
+    if host == "localhost" or host.endswith((".local", ".internal")):
+        return "Local addresses are not allowed."
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        return "Local/private IP addresses are not allowed."
+    return None
+
+
+def host_of(url: str) -> str:
+    return (urlparse(url).hostname or "").lower()
+
+
+def extract_media(html: str, base_url: str) -> list[dict]:
+    """Every direct mp4/gif link in the page, in page order -> [{'url', 'kind'}]."""
+    text = html.replace("\\/", "/").replace("\\u002F", "/").replace("\\u0026", "&")
+    hits: list[tuple[int, str]] = []
+    for rx in (ABS_RE, REL_RE):
+        hits.extend((m.start(1), m.group(1)) for m in rx.finditer(text))
+    hits.sort()
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for _, raw in hits:
+        parsed = urlparse(urljoin(base_url, unescape(raw).strip()))
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            continue
+        path = parsed.path
+        lower = path.lower()
+        ext = lower.rsplit(".", 1)[-1]
+        if ext not in ("mp4", "gifv", "gif") or any(j in lower for j in JUNK_PARTS):
+            continue
+        if ext == "gifv":  # imgur-style: the real file is the .mp4 next to it
+            path, ext = path[:-5] + ".mp4", "mp4"
+        url = urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, parsed.query, ""))
+        if url not in seen:
+            seen.add(url)
+            out.append({"url": url, "kind": "gif" if ext == "gif" else "mp4"})
+    return out
+
+
+def _clean(text: str) -> str:
+    return " ".join(unescape(TAGS_RE.sub(" ", text)).split())[:100]
+
+
+def detail_links(html: str, base_url: str) -> list[dict]:
+    """Thumbnail-card links to pages on the same site -> [{'url', 'title'}] in page order."""
+    base_host = host_of(base_url).removeprefix("www.")
+    base_clean = base_url.split("#")[0]
+    out: list[dict] = []
+    seen: set[str] = set()
+    for match in A_RE.finditer(html):
+        attrs, inner = match.group(1), match.group(2)
+        if not MEDIA_TAG_RE.search(inner):
+            continue
+        href = HREF_RE.search(attrs)
+        if not href:
+            continue
+        parsed = urlparse(urljoin(base_url, unescape(href.group(1)).strip()))
+        if parsed.scheme not in ("http", "https"):
+            continue
+        if (parsed.hostname or "").lower().removeprefix("www.") != base_host:
+            continue
+        path = parsed.path.lower()
+        if path in ("", "/") or path.endswith(STATIC_EXT) or any(s in path for s in SKIP_PATHS):
+            continue
+        url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, ""))
+        if url in seen or url == base_clean:
+            continue
+        seen.add(url)
+        title_attr = TITLE_ATTR_RE.search(attrs)
+        alt = ALT_RE.search(inner)
+        title = (
+            (title_attr.group(1) if title_attr and title_attr.group(1).strip() else "")
+            or (alt.group(1) if alt and alt.group(1).strip() else "")
+            or inner
+        )
+        out.append({"url": url, "title": _clean(title)})
+    return out
+
+
+def page_title(html: str) -> str:
+    """og:title or <title>, with a trailing ' | Site name' removed."""
+    og = OG_TITLE_RE.search(html)
+    raw = (og.group(1) or og.group(2)) if og else ""
+    if not raw:
+        tag = TITLE_TAG_RE.search(html)
+        raw = tag.group(1) if tag else ""
+    text = _clean(raw)
+    for sep in (" | ", " - ", " – ", " — ", " :: "):
+        head = text.split(sep)[0].strip()
+        if len(head) >= 4:
+            text = head
+    return text
+
+
+def title_from_url(url: str, fallback: str = "GIF") -> str:
+    """'.../hot-latina-dance_01.mp4' -> 'hot latina dance 01'; hash-like names -> fallback."""
+    name = unquote(urlparse(url).path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
+    name = " ".join(re.sub(r"[-_.+]+", " ", name).split())
+    letters = sum(ch.isalpha() for ch in name)
+    if letters < 3 or (" " not in name and len(name) > 24):
+        return fallback
+    return name[:100]
